@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import IOKit.hid
 
 // Curtain Lite: ONLY the Keep Awake curtain of ThreeFingerSwitcher, as a small menu-bar app.
 // No trackpad gestures, no switcher, no launcher, no multitouch framework, so it builds and runs on
@@ -81,7 +82,19 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
     private func requestPermissions() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
-        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        if !CGPreflightListenEventAccess() {
+            // CGRequestListenEventAccess alone did not list the app on macOS 26 (zion). IOHIDRequestAccess and a
+            // real listen-only keyboard tap both make macOS add it to Input Monitoring and show its prompt.
+            _ = CGRequestListenEventAccess()
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            if let probe = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                             eventsOfInterest: mask, callback: { _, _, e, _ in Unmanaged.passUnretained(e) },
+                                             userInfo: nil) {
+                CGEvent.tapEnable(tap: probe, enable: false)
+                CFMachPortInvalidate(probe)
+            }
+        }
         logPermissions()
         let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.logPermissions() }
