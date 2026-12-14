@@ -59,6 +59,9 @@ final class SilentOwnerListener {
     nonisolated static let trustedQuiet: TimeInterval = 5
     nonisolated static let maxPasswordTries = 5
     private var passwordField: NSSecureTextField?
+    /// CURTAIN LITE: the card was opened by the owner's own request (menu Lower / Quit). Trusted keys
+    /// (Screen Sharing) then type into it instead of closing it.
+    private var ownerRequested = false
     private var passwordTries = 0
     private var passwordDeadline: DispatchWorkItem?
     private var verifying = false
@@ -172,6 +175,17 @@ final class SilentOwnerListener {
         takeFocus()
     }
 
+    /// CURTAIN LITE: the owner asked to lower the curtain (menu Lower / Quit). Open the card now, also for
+    /// a remote owner; success ends the session like a person's correct password, nothing else does.
+    func requestUnlock() {
+        ownerRequested = true
+        if inPasswordEntry { focusPasswordField(); return }
+        paused = true
+        retryAfter = 0
+        beginPasswordEntry()
+        GuardLog.write("password-entry requested by the owner (lower / quit)")
+    }
+
     /// Pause while the visible password prompt is up (it needs focus); resume afterwards.
     func setPaused(_ on: Bool) {
         paused = on
@@ -184,6 +198,8 @@ final class SilentOwnerListener {
     /// returns to the agent's app). Only keyboard events need this: they go to the key window — ours.
     func noteTrusted(_ type: CGEventType, _ event: CGEvent) -> Bool {
         lastTrusted = now
+        // CURTAIN LITE: an owner-requested card takes the trusted user's keys (they type the password remotely).
+        if ownerRequested, inPasswordEntry { return false }
         // CURTAIN LITE rule 4: the trusted user (Screen Sharing owner, agent) types while the card is open:
         // close the card and re-deliver the keys to the app they were meant for, instead of holding them.
         if passwordOnly, inPasswordEntry, Self.isKeyboard(type), let copy = event.copy() {
@@ -452,6 +468,7 @@ final class SilentOwnerListener {
     private func endPasswordEntry(resume: Bool) {
         passwordDeadline?.cancel()
         passwordDeadline = nil
+        ownerRequested = false
         guard passwordField != nil else { return }
         cancelEvaluation()
         if let o = typingObserver { NotificationCenter.default.removeObserver(o) }

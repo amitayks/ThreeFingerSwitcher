@@ -107,6 +107,8 @@ final class KeepAwakeController {
         /// Guard events for the log + the user's hook: ("intrusion" | "auth-ok" | "auth-failed", detail).
         var notify: (String, String) -> Void = { _, _ in }
         var now: () -> TimeInterval = { Date().timeIntervalSinceReferenceDate }
+        /// CURTAIN LITE: open the owner check on request (menu Lower / Quit).
+        var requestOwnerCheck: (Any) -> Void = { _ in }
 
         static var live: Effects { live(policy: InputTrustPolicy.live(trustedBundleIDs: { ["ai.shift.vex.desktop"] }),
                                          hookCommand: { "" }) }
@@ -191,6 +193,9 @@ final class KeepAwakeController {
                 notify: { event, detail in
                     GuardLog.write("\(event) \(detail)")
                     GuardHook.run(command: hookCommand(), event: event, detail: detail)
+                },
+                requestOwnerCheck: { token in
+                    MainActor.assumeIsolated { (token as? SilentOwnerListener)?.requestUnlock() }
                 })
         }
     }
@@ -450,6 +455,15 @@ final class KeepAwakeController {
 
     /// The silent listener's answer: the owner's finger ends the session; an unrecognized finger opens
     /// the visible prompt WITH a password option (Curtain) or locks (Lock).
+    /// CURTAIN LITE: the owner asked to lower the curtain (menu Lower / Quit). The same password check as a
+    /// person's touch; never an explicit stop. False when no owner check can run (nothing is lowered then).
+    @discardableResult
+    func requestOwnerCheck() -> Bool {
+        guard isActive, let token = listenerToken else { return false }
+        effects.requestOwnerCheck(token)
+        return true
+    }
+
     private func listenerEnded(_ result: SilentOwnerListener.Result) {
         guard isActive, !authInFlight else { return }
         switch result {

@@ -13,8 +13,10 @@ import IOKit.hid
 // with the curtain up, its watchdog locks the Mac.
 //
 // Raise it with Control-Option-Command-L, the menu-bar item, or `open -g curtainlite://on`.
-// Nothing lowers it except the owner's finger or password (or quitting the app, which a person
-// behind the curtain cannot click).
+// Lower it with the menu's "Lower Curtain…": that asks for the login password, also for the owner
+// working remotely through Screen Sharing. Quit while the curtain is up asks for the password too, and
+// a sleep locks the screen before the curtain comes down. So nobody who takes over the Mac (Screen
+// Sharing, an agent, another app) can lower it without the password.
 
 // `--curtain-watchdog <pid> <marker>`: this launch is the crash watchdog, not the app.
 CurtainWatchdog.runIfRequested()
@@ -44,6 +46,10 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
     private var stateItem: NSMenuItem?
     private var hotKeyRef: EventHotKeyRef?
     private var armWork: DispatchWorkItem?
+    private var raiseItem: NSMenuItem?
+    private var lowerItem: NSMenuItem?
+    /// Quit was asked while the curtain was up: quit once the owner's password lowers it.
+    private var quitAfterUnlock = false
 
     private lazy var controller: KeepAwakeController = {
         let d = UserDefaults.standard
@@ -62,11 +68,26 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         NSAppleEventManager.shared().setEventHandler(
             self, andSelector: #selector(handleURL(_:withReply:)),
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
-        controller.onActiveChanged = { [weak self] in self?.refresh() }
+        controller.onActiveChanged = { [weak self] in
+            guard let self else { return }
+            self.refresh()
+            if !self.controller.isActive, self.quitAfterUnlock {
+                self.quitAfterUnlock = false
+                NSApp.terminate(nil)
+            }
+        }
         // Never strand a dimmed screen: stop (explicitly, never locks) before sleep.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.controller.stop() } }
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.controller.isActive else { return }
+                // Never let a sleep lower the curtain without the password: lock first, then restore.
+                GuardLog.write("curtain-lite sleep: locking the screen before the curtain comes down")
+                ScreenLocker.lock()
+                self.controller.stop()
+            }
+        }
         GuardLog.write("curtain-lite started (trusted: \((UserDefaults.standard.stringArray(forKey: "keepAwakeTrustedApps") ?? []).joined(separator: ",")))")
         requestPermissions()
         refresh()
@@ -112,8 +133,30 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         refresh()
     }
 
+    /// Quit while the curtain is up needs the owner's password (menu, AppleScript quit, logout alike).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard controller.isActive else { return .terminateNow }
+        GuardLog.write("curtain-lite quit asked while the curtain is up: password required")
+        quitAfterUnlock = true
+        if !controller.requestOwnerCheck() {
+            // No owner check can run (should not happen in Curtain mode): refuse rather than open the Mac.
+            quitAfterUnlock = false
+            GuardLog.write("curtain-lite quit refused: no owner check available")
+        }
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         controller.stop()
+    }
+
+    // MARK: - Lower (password)
+
+    @objc func lowerCurtain() {
+        guard controller.isActive else { return }
+        GuardLog.write("curtain-lite lower requested: password required")
+        quitAfterUnlock = false
+        if !controller.requestOwnerCheck() { GuardLog.write("curtain-lite lower refused: no owner check available") }
     }
 
     // MARK: - Raise
@@ -169,15 +212,23 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         raise.keyEquivalentModifierMask = [.control, .option, .command]
         raise.target = self
         menu.addItem(raise)
+        let lower = NSMenuItem(title: "Lower Curtain…", action: #selector(lowerCurtain), keyEquivalent: "")
+        lower.target = self
+        menu.addItem(lower)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Curtain Lite", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
         stateItem = state
+        raiseItem = raise
+        lowerItem = lower
     }
 
     private func refresh() {
         let on = controller.isActive
+        raiseItem?.isEnabled = !on
+        lowerItem?.isEnabled = on
         statusItem?.button?.title = on ? "◼︎" : "◻︎"
         statusItem?.button?.toolTip = on ? "Curtain is up" : "Curtain is down (⌃⌥⌘L to raise)"
         let ready = AXIsProcessTrusted() && CGPreflightListenEventAccess()
