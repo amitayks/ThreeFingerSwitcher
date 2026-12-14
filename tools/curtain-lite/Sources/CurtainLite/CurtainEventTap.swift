@@ -108,6 +108,11 @@ final class CurtainEventTap {
         if ownPasswordEntry, SilentOwnerListener.isKeyboard(type), NSApp.isActive {
             return Unmanaged.passUnretained(event)
         }
+        // CURTAIN LITE: a gesture event (type 29) alone is swallowed SILENTLY. On zion, remote Screen Sharing
+        // gestures produced type-29 events marked as hardware (pid 0) with nobody at the Mac; reporting them
+        // opened the password card and stole focus from the remote owner. A real person still moves the
+        // pointer, clicks, scrolls or types, and those report as before.
+        if type.rawValue == 29 { return nil }
         let t = Date().timeIntervalSinceReferenceDate
         if t - lastReport >= Self.reportInterval {
             lastReport = t
