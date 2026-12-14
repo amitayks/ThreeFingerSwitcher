@@ -67,6 +67,35 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.controller.stop() } }
         GuardLog.write("curtain-lite started (trusted: \((UserDefaults.standard.stringArray(forKey: "keepAwakeTrustedApps") ?? []).joined(separator: ",")))")
+        requestPermissions()
+        refresh()
+    }
+
+    // MARK: - Permissions (the curtain tap needs Accessibility; keyboard events also need Input Monitoring)
+
+    private var permissionTimer: Timer?
+    private var lastPermissions = ""
+
+    /// Ask once (this adds the app to both lists in System Settings), then log every change, so the
+    /// state is readable from the guard log without the TCC database.
+    private func requestPermissions() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        logPermissions()
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.logPermissions() }
+        }
+        t.tolerance = 2
+        RunLoop.main.add(t, forMode: .common)
+        permissionTimer = t
+    }
+
+    private func logPermissions() {
+        let now = "accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess())"
+        guard now != lastPermissions else { return }
+        lastPermissions = now
+        GuardLog.write("curtain-lite permissions \(now)")
         refresh()
     }
 
@@ -78,6 +107,12 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
 
     @objc func raiseCurtain() {
         guard !controller.isActive else { return }
+        // Without Accessibility the controller falls back to "any input locks the Mac": refuse instead,
+        // so a raise before the grants never locks anyone out by surprise.
+        guard AXIsProcessTrusted() else {
+            GuardLog.write("curtain-lite raise refused: no Accessibility permission")
+            return
+        }
         let pct = UserDefaults.standard.integer(forKey: "dimPercent")
         controller.start(KeepAwakeController.Config(
             dimLevel: KeepAwakeController.fraction(fromPercent: Double(pct)),
@@ -132,7 +167,9 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         let on = controller.isActive
         statusItem?.button?.title = on ? "◼︎" : "◻︎"
         statusItem?.button?.toolTip = on ? "Curtain is up" : "Curtain is down (⌃⌥⌘L to raise)"
-        stateItem?.title = on ? (controller.isCurtained ? "Curtain is up" : "Arming…") : "Curtain is down"
+        let ready = AXIsProcessTrusted() && CGPreflightListenEventAccess()
+        stateItem?.title = on ? (controller.isCurtained ? "Curtain is up" : "Arming…")
+                              : (ready ? "Curtain is down" : "Needs Accessibility + Input Monitoring")
     }
 
     // MARK: - Global shortcut (Carbon hot key: no permission needed)
