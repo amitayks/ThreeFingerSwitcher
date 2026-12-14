@@ -1,0 +1,161 @@
+import AppKit
+import Carbon.HIToolbox
+
+// Curtain Lite: ONLY the Keep Awake curtain of ThreeFingerSwitcher, as a small menu-bar app.
+// No trackpad gestures, no switcher, no launcher, no multitouch framework, so it builds and runs on
+// Intel Macs with the Command Line Tools alone.
+//
+// While the curtain is up: every display is dimmed to 0, the Mac never sleeps or idle-locks, a
+// person's keyboard, mouse and trackpad input is swallowed, and input from trusted apps (Vex, Screen
+// Sharing) passes, so agents keep working on the screen. The owner ends it with Touch ID where the
+// Mac can read a finger, else with the login password in the app's own blind card. If the app dies
+// with the curtain up, its watchdog locks the Mac.
+//
+// Raise it with Control-Option-Command-L, the menu-bar item, or `open -g curtainlite://on`.
+// Nothing lowers it except the owner's finger or password (or quitting the app, which a person
+// behind the curtain cannot click).
+
+// `--curtain-watchdog <pid> <marker>`: this launch is the crash watchdog, not the app.
+CurtainWatchdog.runIfRequested()
+
+enum LiteDefaults {
+    static let trustedApps = [
+        "ai.shift.vex.desktop",            // Vex Desktop
+        "ai.shift-labs.vex.desktop.dev",   // Vex Dev (zion)
+        "com.apple.screensharing.agent",   // remote control through Screen Sharing
+        "com.apple.AppleVNCServer",
+    ]
+    static let dimPercent = 0
+    static let armDelay: TimeInterval = 1.0   // let the shortcut's own key-up pass before arming
+
+    static func register() {
+        UserDefaults.standard.register(defaults: [
+            "keepAwakeTrustedApps": trustedApps,
+            "keepAwakeHookCommand": "",
+            "dimPercent": dimPercent,
+        ])
+    }
+}
+
+@MainActor
+final class LiteDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var stateItem: NSMenuItem?
+    private var hotKeyRef: EventHotKeyRef?
+    private var armWork: DispatchWorkItem?
+
+    private lazy var controller: KeepAwakeController = {
+        let d = UserDefaults.standard
+        return KeepAwakeController(effects: .live(
+            policy: InputTrustPolicy.live(trustedBundleIDs: {
+                d.stringArray(forKey: "keepAwakeTrustedApps") ?? LiteDefaults.trustedApps
+            }),
+            hookCommand: { d.string(forKey: "keepAwakeHookCommand") ?? "" }))
+    }()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        LiteDefaults.register()
+        NSApp.setActivationPolicy(.accessory)
+        buildStatusItem()
+        registerHotKey()
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(handleURL(_:withReply:)),
+            forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+        controller.onActiveChanged = { [weak self] in self?.refresh() }
+        // Never strand a dimmed screen: stop (explicitly, never locks) before sleep.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.controller.stop() } }
+        GuardLog.write("curtain-lite started (trusted: \((UserDefaults.standard.stringArray(forKey: "keepAwakeTrustedApps") ?? []).joined(separator: ",")))")
+        refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.stop()
+    }
+
+    // MARK: - Raise
+
+    @objc func raiseCurtain() {
+        guard !controller.isActive else { return }
+        let pct = UserDefaults.standard.integer(forKey: "dimPercent")
+        controller.start(KeepAwakeController.Config(
+            dimLevel: KeepAwakeController.fraction(fromPercent: Double(pct)),
+            dimKeyboard: true,
+            lockOnStop: false,
+            curtain: true))
+        GuardLog.write("curtain-lite raise requested")
+        // Arm after the trigger's own input is over (the controller arms on an "empty" frame).
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.controller.isActive else { return }
+                self.controller.noteTouch(fingerCount: 0)
+                GuardLog.write(self.controller.isCurtained ? "curtain-lite armed (curtain up)"
+                                                           : "curtain-lite armed WITHOUT tap (fallback: any input locks)")
+                self.refresh()
+            }
+        }
+        armWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + LiteDefaults.armDelay, execute: work)
+    }
+
+    @objc private func handleURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        guard let s = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              let url = URL(string: s), url.scheme == "curtainlite" else { return }
+        switch url.host ?? url.path {
+        case "on": raiseCurtain()
+        default: GuardLog.write("curtain-lite ignored url \(url.host ?? "")")
+        }
+    }
+
+    // MARK: - Menu bar
+
+    private func buildStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        let state = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        state.isEnabled = false
+        menu.addItem(state)
+        menu.addItem(.separator())
+        let raise = NSMenuItem(title: "Raise Curtain", action: #selector(raiseCurtain), keyEquivalent: "l")
+        raise.keyEquivalentModifierMask = [.control, .option, .command]
+        raise.target = self
+        menu.addItem(raise)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit Curtain Lite", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        item.menu = menu
+        statusItem = item
+        stateItem = state
+    }
+
+    private func refresh() {
+        let on = controller.isActive
+        statusItem?.button?.title = on ? "◼︎" : "◻︎"
+        statusItem?.button?.toolTip = on ? "Curtain is up" : "Curtain is down (⌃⌥⌘L to raise)"
+        stateItem?.title = on ? (controller.isCurtained ? "Curtain is up" : "Arming…") : "Curtain is down"
+    }
+
+    // MARK: - Global shortcut (Carbon hot key: no permission needed)
+
+    private func registerHotKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, user -> OSStatus in
+            guard let user else { return noErr }
+            let d = Unmanaged<LiteDelegate>.fromOpaque(user).takeUnretainedValue()
+            DispatchQueue.main.async { MainActor.assumeIsolated { d.raiseCurtain() } }
+            return noErr
+        }, 1, &spec, me, nil)
+        let id = EventHotKeyID(signature: OSType(0x4355_524C), id: 1)   // "CURL"
+        let mods = UInt32(controlKey | optionKey | cmdKey)
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_L), mods, id, GetApplicationEventTarget(), 0, &hotKeyRef)
+        if status != noErr { GuardLog.write("curtain-lite hot key not registered (\(status))") }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = LiteDelegate()
+    app.delegate = delegate
+    app.run()
+}
