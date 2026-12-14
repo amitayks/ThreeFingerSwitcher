@@ -104,19 +104,23 @@ final class CurtainEventTap {
             if onTrusted?(type, event) == true { return nil }
             return Unmanaged.passUnretained(event)
         }
+        // CURTAIN LITE (Amitay, 2026-12-14): only the owner's shortcut (Control-Option-Command-L) opens the
+        // password card. Detected here, at the tap, so it works whatever else the system does with hot keys.
+        if (type == .keyDown || type == .keyUp), Self.isOwnerShortcut(event) {
+            if type == .keyDown, let cb = Self.onShortcut { DispatchQueue.main.async { cb() } }
+            return nil
+        }
         if passThrough, allowedForPrompt(type, event) { return Unmanaged.passUnretained(event) }
-        if ownPasswordEntry, SilentOwnerListener.isKeyboard(type), NSApp.isActive {
+        // While the card is open, only typing keys reach it: no function, brightness or media keys.
+        if ownPasswordEntry, SilentOwnerListener.isKeyboard(type), NSApp.isActive, !Self.isFunctionKey(type, event) {
             return Unmanaged.passUnretained(event)
         }
-        // CURTAIN LITE: a gesture event (type 29) alone is swallowed SILENTLY. On zion, remote Screen Sharing
-        // gestures produced type-29 events marked as hardware (pid 0) with nobody at the Mac; reporting them
-        // opened the password card and stole focus from the remote owner. A real person still moves the
-        // pointer, clicks, scrolls or types, and those report as before.
-        if type.rawValue == 29 { return nil }
+        // CURTAIN LITE: everything else from a person is swallowed SILENTLY: no card, no brightness, nothing.
+        // (A swallow is logged at most once per 30 s, for evidence; it no longer reports an intrusion.)
         let t = Date().timeIntervalSinceReferenceDate
-        if t - lastReport >= Self.reportInterval {
+        if t - lastReport >= 30 {
             lastReport = t
-            onIntrusion(type, origin)
+            GuardLog.write("swallowed \(type.guardLogName) from \(origin)")
         }
         return nil   // swallowed: the stranger's input never reaches any app
     }
@@ -149,6 +153,24 @@ final class CurtainEventTap {
     /// gestures (swipe/magnify/rotate — Mission Control and Space swipes), and system-defined events
     /// (media keys, the power / Touch ID button press).
     static let mask: CGEventMask = ~CGEventMask(0)
+
+    /// CURTAIN LITE: called (on the main thread) when the owner's shortcut is pressed behind the curtain.
+    nonisolated(unsafe) static var onShortcut: (() -> Void)?
+
+    /// Control-Option-Command-L (no Shift), the same key as the menu's Raise Curtain.
+    nonisolated static func isOwnerShortcut(_ event: CGEvent) -> Bool {
+        guard event.getIntegerValueField(.keyboardEventKeycode) == 37 else { return false }   // kVK_ANSI_L
+        let f = event.flags
+        return f.contains(.maskControl) && f.contains(.maskAlternate) && f.contains(.maskCommand) && !f.contains(.maskShift)
+    }
+
+    /// F1-F20 (and the brightness / media functions they carry on Apple keyboards): never typed into the card.
+    nonisolated static let functionKeycodes: Set<Int64> = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+                                                           105, 107, 113, 106, 64, 79, 80, 90, 145, 144, 160, 131, 177, 176]
+    nonisolated static func isFunctionKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        guard type == .keyDown || type == .keyUp else { return false }
+        return functionKeycodes.contains(event.getIntegerValueField(.keyboardEventKeycode))
+    }
 }
 
 extension CGEventType {

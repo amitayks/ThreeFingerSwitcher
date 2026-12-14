@@ -13,6 +13,8 @@ import IOKit.hid
 // with the curtain up, its watchdog locks the Mac.
 //
 // Raise it with Control-Option-Command-L, the menu-bar item, or `open -g curtainlite://on`.
+// Behind the curtain a person's input does nothing at all (no card, no brightness, no media keys);
+// only the same shortcut opens the password card.
 // Lower it with the menu's "Lower Curtain…": that asks for the login password, also for the owner
 // working remotely through Screen Sharing. Quit while the curtain is up asks for the password too, and
 // a sleep locks the screen before the curtain comes down. So nobody who takes over the Mac (Screen
@@ -68,6 +70,9 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         NSAppleEventManager.shared().setEventHandler(
             self, andSelector: #selector(handleURL(_:withReply:)),
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+        CurtainEventTap.onShortcut = { [weak self] in
+            MainActor.assumeIsolated { self?.shortcutPressed("curtain tap") }
+        }
         controller.onActiveChanged = { [weak self] in
             guard let self else { return }
             self.refresh()
@@ -269,9 +274,15 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         shortcutPressed(via)
     }
 
+    /// The one shortcut: raises the curtain when it is down; behind the curtain it opens the password card.
     func shortcutPressed(_ via: String) {
-        GuardLog.write("curtain-lite shortcut pressed (\(via))\(controller.isActive ? ", curtain already up" : "")")
-        raiseCurtain()
+        if controller.isActive {
+            GuardLog.write("curtain-lite shortcut pressed (\(via)): password card")
+            lowerCurtain()
+        } else {
+            GuardLog.write("curtain-lite shortcut pressed (\(via)): raise")
+            raiseCurtain()
+        }
     }
 }
 
