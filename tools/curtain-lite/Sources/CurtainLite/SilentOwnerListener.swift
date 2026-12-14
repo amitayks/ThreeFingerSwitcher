@@ -54,6 +54,9 @@ final class SilentOwnerListener {
     /// Lets the curtain pass hardware keys into the password field (set only during entry).
     var setKeyPassThrough: (Bool) -> Void = { _ in }
     nonisolated static let passwordIdleTimeout: TimeInterval = 30
+    /// CURTAIN LITE: a trusted user (Screen Sharing owner, agent) acted this recently -> the card stays
+    /// away, so it never steals focus from them (zion, 2026-12-14: remote clicks were lost to the card).
+    nonisolated static let trustedQuiet: TimeInterval = 5
     nonisolated static let maxPasswordTries = 5
     private var passwordField: NSSecureTextField?
     private var passwordTries = 0
@@ -154,6 +157,7 @@ final class SilentOwnerListener {
 
     /// A person touched the Mac: take focus now and show the fingerprint icon (the owner's cue).
     func attend() {
+        if passwordOnly, now - lastTrusted < Self.trustedQuiet { return }   // CURTAIN LITE rule 1
         if inPasswordEntry { focusPasswordField(); return }
         if passwordOnly {
             // CURTAIN LITE: open the blind password card (after 5 wrong passwords, wait 30 s first).
@@ -180,6 +184,17 @@ final class SilentOwnerListener {
     /// returns to the agent's app). Only keyboard events need this: they go to the key window — ours.
     func noteTrusted(_ type: CGEventType, _ event: CGEvent) -> Bool {
         lastTrusted = now
+        // CURTAIN LITE rule 4: the trusted user (Screen Sharing owner, agent) types while the card is open:
+        // close the card and re-deliver the keys to the app they were meant for, instead of holding them.
+        if passwordOnly, inPasswordEntry, Self.isKeyboard(type), let copy = event.copy() {
+            GuardLog.write("password-entry closed (trusted keys)")
+            endPasswordEntry(resume: false)
+            paused = false
+            copy.setIntegerValueField(.eventSourceUserData, value: Self.repostMarker)
+            held.append(copy)
+            if !handingBack { handBack() }
+            return true
+        }
         guard isFront || handingBack || inPasswordEntry, Self.isKeyboard(type), let copy = event.copy() else { return false }
         copy.setIntegerValueField(.eventSourceUserData, value: Self.repostMarker)
         held.append(copy)
@@ -217,6 +232,12 @@ final class SilentOwnerListener {
     private func otherAppActivated(_ app: NSRunningApplication?) {
         guard let app, app.processIdentifier != getpid() else { return }
         returnApp = app
+        // CURTAIN LITE rule 2: a trusted user moved focus away from the card: close it, do not fight back.
+        if passwordOnly, inPasswordEntry, now - lastTrusted < Self.trustedQuiet {
+            GuardLog.write("password-entry closed (trusted input took focus)")
+            endPasswordEntry(resume: true)
+            return
+        }
         rearmDelay = 1
         // Touch ID stops reading once we are not in front; drop the context so the next grab is clean.
         cancelEvaluation()

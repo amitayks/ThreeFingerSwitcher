@@ -454,7 +454,7 @@ final class KeepAwakeController {
         guard isActive, !authInFlight else { return }
         switch result {
         case .success:
-            effects.notify("auth-ok", "touch id (silent)")
+            effects.notify("auth-ok", "owner check (silent: finger or password)")
             stop(reason: .explicit)
         case .failed:
             effects.notify("auth-failed", "finger not recognized")
