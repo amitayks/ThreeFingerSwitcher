@@ -244,13 +244,34 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         InstallEventHandler(GetApplicationEventTarget(), { _, _, user -> OSStatus in
             guard let user else { return noErr }
             let d = Unmanaged<LiteDelegate>.fromOpaque(user).takeUnretainedValue()
-            DispatchQueue.main.async { MainActor.assumeIsolated { d.raiseCurtain() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { d.shortcutPressed("carbon hot key") } }
             return noErr
         }, 1, &spec, me, nil)
         let id = EventHotKeyID(signature: OSType(0x4355_524C), id: 1)   // "CURL"
         let mods = UInt32(controlKey | optionKey | cmdKey)
         let status = RegisterEventHotKey(UInt32(kVK_ANSI_L), mods, id, GetApplicationEventTarget(), 0, &hotKeyRef)
-        if status != noErr { GuardLog.write("curtain-lite hot key not registered (\(status))") }
+        GuardLog.write(status == noErr ? "curtain-lite hot key registered (ctrl+opt+cmd+L)"
+                                       : "curtain-lite hot key not registered (\(status))")
+        // Second path (zion, 2026-12-14: the hot key did not fire from Screen Sharing): watch key-downs
+        // directly. Needs Accessibility, which the curtain already holds. A raise is idempotent.
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            MainActor.assumeIsolated { self?.checkShortcut(e, "global key monitor") }
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            MainActor.assumeIsolated { self?.checkShortcut(e, "local key monitor") }
+            return e
+        }
+    }
+
+    private func checkShortcut(_ e: NSEvent, _ via: String) {
+        let mods = e.modifierFlags.intersection([.control, .option, .command, .shift])
+        guard e.keyCode == UInt16(kVK_ANSI_L), mods == [.control, .option, .command] else { return }
+        shortcutPressed(via)
+    }
+
+    func shortcutPressed(_ via: String) {
+        GuardLog.write("curtain-lite shortcut pressed (\(via))\(controller.isActive ? ", curtain already up" : "")")
+        raiseCurtain()
     }
 }
 
