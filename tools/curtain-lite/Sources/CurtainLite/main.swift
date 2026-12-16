@@ -32,12 +32,17 @@ enum LiteDefaults {
     ]
     static let dimPercent = 0
     static let armDelay: TimeInterval = 1.0   // let the shortcut's own key-up pass before arming
+    /// The curtain is the screen saver: it raises by itself after this many seconds with no input from a
+    /// person (trusted input from agents and Screen Sharing does not count). 0 turns it off. Keep it below
+    /// macOS display sleep, so the curtain comes up before Apple's screen saver or lock.
+    static let idleRaiseSeconds = 300
 
     static func register() {
         UserDefaults.standard.register(defaults: [
             "keepAwakeTrustedApps": trustedApps,
             "keepAwakeHookCommand": "",
             "dimPercent": dimPercent,
+            "idleRaiseSeconds": idleRaiseSeconds,
         ])
     }
 }
@@ -52,6 +57,10 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
     private var lowerItem: NSMenuItem?
     /// Quit was asked while the curtain was up: quit once the owner's password lowers it.
     private var quitAfterUnlock = false
+    /// Idle raise: the last input from a person (untrusted source) while the curtain is down.
+    private var lastHumanInput = Date()
+    private var idleMonitor: InputActivityMonitor?
+    private var idleTimer: Timer?
 
     private lazy var controller: KeepAwakeController = {
         let d = UserDefaults.standard
@@ -75,6 +84,8 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onActiveChanged = { [weak self] in
             guard let self else { return }
+            // The owner just lowered the curtain (or it just rose): restart the idle count from now.
+            self.lastHumanInput = Date()
             self.refresh()
             if !self.controller.isActive, self.quitAfterUnlock {
                 self.quitAfterUnlock = false
@@ -95,7 +106,44 @@ final class LiteDelegate: NSObject, NSApplicationDelegate {
         }
         GuardLog.write("curtain-lite started (trusted: \((UserDefaults.standard.stringArray(forKey: "keepAwakeTrustedApps") ?? []).joined(separator: ",")))")
         requestPermissions()
+        startIdleRaise()
         refresh()
+    }
+
+    // MARK: - Idle raise (the curtain replaces Apple's screen saver)
+
+    private func startIdleRaise() {
+        let d = UserDefaults.standard
+        idleMonitor = InputActivityMonitor(
+            policy: InputTrustPolicy.live(trustedBundleIDs: {
+                d.stringArray(forKey: "keepAwakeTrustedApps") ?? LiteDefaults.trustedApps
+            }),
+            onInput: { [weak self] in self?.lastHumanInput = Date() })
+        let t = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.idleTick() }
+        }
+        t.tolerance = 5
+        RunLoop.main.add(t, forMode: .common)
+        idleTimer = t
+        GuardLog.write("curtain-lite idle raise after \(d.integer(forKey: "idleRaiseSeconds")) s of no human input (0 = off)")
+    }
+
+    private func idleTick() {
+        let limit = UserDefaults.standard.integer(forKey: "idleRaiseSeconds")
+        guard limit > 0, !controller.isActive, AXIsProcessTrusted() else { return }
+        let idle = Date().timeIntervalSince(lastHumanInput)
+        guard idle >= Double(limit) else { return }
+        // Over the macOS lock screen there is nothing to hide; the lock already protects the Mac.
+        if Self.sessionIsLocked() { return }
+        GuardLog.write("curtain-lite idle raise: no human input for \(Int(idle)) s")
+        raiseCurtain()
+    }
+
+    private static func sessionIsLocked() -> Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if (info["CGSSessionScreenIsLocked"] as? Bool) == true { return true }
+        if let onConsole = info[kCGSessionOnConsoleKey as String] as? Bool, !onConsole { return true }
+        return false
     }
 
     // MARK: - Permissions (the curtain tap needs Accessibility; keyboard events also need Input Monitoring)

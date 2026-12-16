@@ -23,6 +23,16 @@ evaluation, no focus grab while agents work, and a person's first input opens th
 The three changed files are marked `CURTAIN LITE`; the rest are copies of
 `Sources/ThreeFingerSwitcher/App` and `Windows` at commit 1714192.
 
+## Idle raise: the curtain is the screen saver
+With the curtain down, Curtain Lite counts the time since the last input from a person. Input from
+trusted apps (agents, Screen Sharing) does not count. After `idleRaiseSeconds` (default 300) it raises
+the curtain by itself, so the curtain comes up before Apple's screen saver or display sleep. It does
+nothing over the macOS lock screen. While the curtain is up it holds the no-display-sleep assertion and
+pokes user activity on its heartbeat, so the display never sleeps and the Mac never idle-locks.
+Change it with `defaults write ai.shift.curtain-lite idleRaiseSeconds -int <s>` (0 = off) and relaunch.
+For this to win, keep the macOS screen saver off (`defaults -currentHost write com.apple.screensaver
+idleTime -int 0`) and macOS display sleep longer than `idleRaiseSeconds`.
+
 ## Build and install
 ```bash
 ./scripts/make-dev-cert.sh          # once: a stable signing identity, so grants survive rebuilds
